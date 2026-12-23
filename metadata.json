@@ -1,0 +1,6 @@
+{
+  "name": "S — Personal Career & Skill-Building Dashboard",
+  "description": "A private matte-black and metallic-gold personal operating system for career planning, six interactive worksheets, daily execution tracking, 12-month project shipping, focus sessions, and progress analytics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
