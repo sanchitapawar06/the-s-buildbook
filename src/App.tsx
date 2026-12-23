@@ -2,7 +2,6 @@ import React, { useState } from 'react';
 import { Menu, X } from 'lucide-react';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { WorkspaceProvider, useWorkspace } from './context/WorkspaceContext';
-import { AuthGate } from './components/AuthGate';
 import { Sidebar } from './components/Sidebar';
 import { SignatureLogo } from './components/SignatureLogo';
 import { DashboardView } from './views/DashboardView';
@@ -35,21 +34,8 @@ const PAGE_LABELS: Record<string, string> = {
 };
 
 const WorkspaceShell: React.FC = () => {
-  const { user, authReady, dataLoading, activePage, savingState, toasts, dismissToast } = useWorkspace();
+  const { activePage, savingState, toasts, dismissToast } = useWorkspace();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-
-  if (!authReady) {
-    return (
-      <div className="min-h-screen bg-[#0B0B0B] flex flex-col items-center justify-center gap-4">
-        <SignatureLogo size={64} animate />
-        <span className="text-xs text-[#767676]">Loading workspace...</span>
-      </div>
-    );
-  }
-
-  if (!user) {
-    return <AuthGate />;
-  }
 
   const renderPage = () => {
     switch (activePage) {
@@ -106,21 +92,13 @@ const WorkspaceShell: React.FC = () => {
           </div>
 
           <div className="text-xs text-[#767676] whitespace-nowrap shrink-0">
-            {savingState === 'saving' ? 'Saving...' : savingState === 'saved' ? 'Saved' : ''}
+            {savingState === 'saving' ? 'Saving...' : savingState === 'saved' ? 'Saved locally' : ''}
           </div>
         </header>
 
         {/* Main Viewport */}
         <main className="flex-1 px-5 py-8 md:px-10 md:py-10">
-          {dataLoading ? (
-            <div className="max-w-5xl mx-auto space-y-4">
-              <div className="h-10 w-64 bg-[#151515] rounded animate-pulse" />
-              <div className="h-24 w-full bg-[#151515] rounded animate-pulse" />
-              <div className="h-64 w-full bg-[#151515] rounded animate-pulse" />
-            </div>
-          ) : (
-            renderPage()
-          )}
+          {renderPage()}
         </main>
       </div>
 

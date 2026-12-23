@@ -1,20 +1,4 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, User } from 'firebase/auth';
-import {
-  collection,
-  deleteDoc,
-  doc,
-  getDoc,
-  limit,
-  onSnapshot,
-  query,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-  where,
-  writeBatch,
-} from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { computeGamification, GamificationSummary } from '../lib/gamification';
 import type {
   ContentPost,
@@ -43,6 +27,9 @@ import {
   normalizeUrl,
 } from '../types';
 
+const STORAGE_KEY = 'signature-s-career-os-v1';
+const LOCAL_OWNER_ID = 'local';
+
 export interface ToastNotice {
   id: string;
   message: string;
@@ -66,10 +53,10 @@ export function getBlankWorksheetData(wsId: WorksheetId): Record<string, unknown
   }
 }
 
-export function makeBlankProject(uid: string, monthIndex: number): ProjectDoc {
+export function makeBlankProject(monthIndex: number): ProjectDoc {
   return {
     id: `month-${String(monthIndex).padStart(2, '0')}`,
-    ownerId: uid,
+    ownerId: LOCAL_OWNER_ID,
     monthIndex,
     title: '',
     problem: '',
@@ -85,9 +72,67 @@ export function makeBlankProject(uid: string, monthIndex: number): ProjectDoc {
   };
 }
 
+interface StoredWorkspaceState {
+  profile: UserProfile;
+  worksheets: WorksheetRecord[];
+  tasks: DailyTask[];
+  reflections: DailyReflection[];
+  projects: ProjectDoc[];
+  sessions: FocusSession[];
+  reviews: WeeklyReview[];
+  contentPosts: ContentPost[];
+  weeklyBlocks: WeeklyBlock[];
+}
+
+function createEmptyState(): StoredWorkspaceState {
+  return {
+    profile: {
+      ownerId: LOCAL_OWNER_ID,
+      displayName: '',
+      dailyFocus: '',
+      xpConfig: { ...DEFAULT_XP_CONFIG },
+      restDays: [],
+    },
+    worksheets: [],
+    tasks: [],
+    reflections: [],
+    projects: [],
+    sessions: [],
+    reviews: [],
+    contentPosts: [],
+    weeklyBlocks: [],
+  };
+}
+
+function loadStateFromStorage(): StoredWorkspaceState {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return createEmptyState();
+    const parsed = JSON.parse(raw) as Partial<StoredWorkspaceState>;
+    const empty = createEmptyState();
+    return {
+      profile: {
+        ownerId: LOCAL_OWNER_ID,
+        displayName: typeof parsed.profile?.displayName === 'string' ? parsed.profile.displayName : '',
+        dailyFocus: typeof parsed.profile?.dailyFocus === 'string' ? parsed.profile.dailyFocus : '',
+        xpConfig: { ...DEFAULT_XP_CONFIG, ...(parsed.profile?.xpConfig || {}) },
+        restDays: Array.isArray(parsed.profile?.restDays) ? parsed.profile.restDays : [],
+      },
+      worksheets: Array.isArray(parsed.worksheets) ? parsed.worksheets : empty.worksheets,
+      tasks: Array.isArray(parsed.tasks) ? parsed.tasks : empty.tasks,
+      reflections: Array.isArray(parsed.reflections) ? parsed.reflections : empty.reflections,
+      projects: Array.isArray(parsed.projects) ? parsed.projects : empty.projects,
+      sessions: Array.isArray(parsed.sessions) ? parsed.sessions : empty.sessions,
+      reviews: Array.isArray(parsed.reviews) ? parsed.reviews : empty.reviews,
+      contentPosts: Array.isArray(parsed.contentPosts) ? parsed.contentPosts : empty.contentPosts,
+      weeklyBlocks: Array.isArray(parsed.weeklyBlocks) ? parsed.weeklyBlocks : empty.weeklyBlocks,
+    };
+  } catch {
+    return createEmptyState();
+  }
+}
+
 interface WorkspaceContextValue {
-  user: User | null;
-  authReady: boolean;
   dataLoading: boolean;
   activePage: NavPageId;
   setActivePage: (p: NavPageId) => void;
@@ -133,25 +178,14 @@ interface WorkspaceContextValue {
 const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
 
 export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [user, setUser] = useState<User | null>(null);
-  const [authReady, setAuthReady] = useState(false);
-  const [dataLoading, setDataLoading] = useState(false);
+  const [state, setState] = useState<StoredWorkspaceState>(() => loadStateFromStorage());
   const [activePage, setActivePage] = useState<NavPageId>('dashboard');
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [savingState, setSavingState] = useState<'idle' | 'saving' | 'saved'>('idle');
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
 
-  const [profileDoc, setProfileDoc] = useState<UserProfile | null>(null);
-  const [worksheetDocs, setWorksheetDocs] = useState<WorksheetRecord[]>([]);
-  const [tasks, setTasks] = useState<DailyTask[]>([]);
-  const [reflections, setReflections] = useState<DailyReflection[]>([]);
-  const [projectDocs, setProjectDocs] = useState<ProjectDoc[]>([]);
-  const [sessions, setSessions] = useState<FocusSession[]>([]);
-  const [reviews, setReviews] = useState<WeeklyReview[]>([]);
-  const [contentPosts, setContentPosts] = useState<ContentPost[]>([]);
-  const [weeklyBlocks, setWeeklyBlocks] = useState<WeeklyBlock[]>([]);
-
   const saveTimerRef = useRef<number | null>(null);
+  const hydratedRef = useRef(false);
 
   const notify = useCallback((message: string, tone: ToastNotice['tone'] = 'gold') => {
     const id = createBlankId();
@@ -168,201 +202,38 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const markSaved = useCallback(() => {
     setSavingState('saved');
     if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-    saveTimerRef.current = window.setTimeout(() => setSavingState('idle'), 2200);
+    saveTimerRef.current = window.setTimeout(() => setSavingState('idle'), 2000);
   }, []);
 
+  // Persist every state change automatically to localStorage
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (u) => {
-      setUser(u);
-      setAuthReady(true);
-    });
-    return unsub;
-  }, []);
-
-  const uid = user?.uid ?? null;
-
-  useEffect(() => {
-    if (!authReady) return;
-    if (!uid) {
-      setProfileDoc(null);
-      setWorksheetDocs([]);
-      setTasks([]);
-      setReflections([]);
-      setProjectDocs([]);
-      setSessions([]);
-      setReviews([]);
-      setContentPosts([]);
-      setWeeklyBlocks([]);
-      setDataLoading(false);
+    if (!hydratedRef.current) {
+      hydratedRef.current = true;
       return;
     }
-
-    setDataLoading(true);
-    let readyCount = 0;
-    const markLoaded = () => {
-      readyCount++;
-      if (readyCount >= 2) setDataLoading(false);
-    };
-
-    const unsubs: (() => void)[] = [];
-
-    // Profile doc
-    const profilePath = `users/${uid}/meta/profile`;
-    unsubs.push(
-      onSnapshot(
-        doc(db, 'users', uid, 'meta', 'profile'),
-        (snap) => {
-          if (snap.exists()) {
-            setProfileDoc(snap.data() as UserProfile);
-          } else {
-            setProfileDoc(null);
-          }
-          markLoaded();
-        },
-        (err) => handleFirestoreError(err, OperationType.GET, profilePath),
-      ),
-    );
-
-    // Worksheets
-    const wsPath = `users/${uid}/worksheets`;
-    unsubs.push(
-      onSnapshot(
-        query(collection(db, wsPath), where('ownerId', '==', uid), limit(10)),
-        (snap) => {
-          setWorksheetDocs(snap.docs.map((d) => ({ ...(d.data() as Omit<WorksheetRecord, 'id'>), id: d.id as WorksheetId })));
-          markLoaded();
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, wsPath),
-      ),
-    );
-
-    // Tasks
-    const tasksPath = `users/${uid}/tasks`;
-    unsubs.push(
-      onSnapshot(
-        query(collection(db, tasksPath), where('ownerId', '==', uid), limit(500)),
-        (snap) => {
-          const list = snap.docs.map((d) => ({ ...(d.data() as Omit<DailyTask, 'id'>), id: d.id }));
-          list.sort((a, b) => (a.date === b.date ? a.title.localeCompare(b.title) : b.date.localeCompare(a.date)));
-          setTasks(list);
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, tasksPath),
-      ),
-    );
-
-    // Reflections
-    const reflPath = `users/${uid}/reflections`;
-    unsubs.push(
-      onSnapshot(
-        query(collection(db, reflPath), where('ownerId', '==', uid), limit(400)),
-        (snap) => {
-          setReflections(snap.docs.map((d) => ({ ...(d.data() as Omit<DailyReflection, 'id'>), id: d.id })));
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, reflPath),
-      ),
-    );
-
-    // Projects
-    const projPath = `users/${uid}/projects`;
-    unsubs.push(
-      onSnapshot(
-        query(collection(db, projPath), where('ownerId', '==', uid), limit(24)),
-        (snap) => {
-          setProjectDocs(snap.docs.map((d) => ({ ...(d.data() as Omit<ProjectDoc, 'id'>), id: d.id })));
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, projPath),
-      ),
-    );
-
-    // Focus sessions
-    const sessPath = `users/${uid}/sessions`;
-    unsubs.push(
-      onSnapshot(
-        query(collection(db, sessPath), where('ownerId', '==', uid), limit(500)),
-        (snap) => {
-          const list = snap.docs.map((d) => ({ ...(d.data() as Omit<FocusSession, 'id'>), id: d.id }));
-          list.sort((a, b) => b.date.localeCompare(a.date));
-          setSessions(list);
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, sessPath),
-      ),
-    );
-
-    // Weekly reviews
-    const revPath = `users/${uid}/reviews`;
-    unsubs.push(
-      onSnapshot(
-        query(collection(db, revPath), where('ownerId', '==', uid), limit(104)),
-        (snap) => {
-          const list = snap.docs.map((d) => ({ ...(d.data() as Omit<WeeklyReview, 'id'>), id: d.id }));
-          list.sort((a, b) => b.weekId.localeCompare(a.weekId));
-          setReviews(list);
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, revPath),
-      ),
-    );
-
-    // Content posts
-    const postPath = `users/${uid}/contentPosts`;
-    unsubs.push(
-      onSnapshot(
-        query(collection(db, postPath), where('ownerId', '==', uid), limit(300)),
-        (snap) => {
-          const list = snap.docs.map((d) => ({ ...(d.data() as Omit<ContentPost, 'id'>), id: d.id }));
-          list.sort((a, b) => (b.publishDate || '').localeCompare(a.publishDate || ''));
-          setContentPosts(list);
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, postPath),
-      ),
-    );
-
-    // Weekly blocks
-    const blockPath = `users/${uid}/weeklyBlocks`;
-    unsubs.push(
-      onSnapshot(
-        query(collection(db, blockPath), where('ownerId', '==', uid), limit(120)),
-        (snap) => {
-          setWeeklyBlocks(snap.docs.map((d) => ({ ...(d.data() as Omit<WeeklyBlock, 'id'>), id: d.id })));
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, blockPath),
-      ),
-    );
-
-    return () => {
-      unsubs.forEach((fn) => fn());
-    };
-  }, [authReady, uid]);
-
-  const profile: UserProfile = useMemo(() => {
-    if (profileDoc) {
-      return {
-        ...profileDoc,
-        xpConfig: { ...DEFAULT_XP_CONFIG, ...(profileDoc.xpConfig || {}) },
-        restDays: Array.isArray(profileDoc.restDays) ? profileDoc.restDays : [],
-      };
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      markSaved();
+    } catch {
+      notify('Browser storage is full or unavailable. Export a JSON backup.', 'error');
     }
-    return {
-      ownerId: uid || '',
-      displayName: '',
-      dailyFocus: '',
-      xpConfig: { ...DEFAULT_XP_CONFIG },
-      restDays: [],
-    };
-  }, [profileDoc, uid]);
+  }, [state, markSaved, notify]);
 
-  // Always present all 12 blank project rows in UI (without writing blank docs to Firestore until user edits!)
+  const profile = state.profile;
+
+  // Always expose 12 monthly project slots
   const projects: ProjectDoc[] = useMemo(() => {
     const byMonth = new Map<number, ProjectDoc>();
-    projectDocs.forEach((p) => byMonth.set(p.monthIndex, p));
+    state.projects.forEach((p) => byMonth.set(p.monthIndex, p));
     return Array.from({ length: 12 }, (_, idx) => {
       const m = idx + 1;
-      return byMonth.get(m) || makeBlankProject(uid || '', m);
+      return byMonth.get(m) || makeBlankProject(m);
     });
-  }, [projectDocs, uid]);
+  }, [state.projects]);
 
   const getWorksheetData = useCallback(
     (wsId: WorksheetId) => {
-      const existing = worksheetDocs.find((w) => w.id === wsId);
+      const existing = state.worksheets.find((w) => w.id === wsId);
       if (!existing) {
         return { data: getBlankWorksheetData(wsId), completionPct: 0 };
       }
@@ -371,511 +242,370 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         completionPct: existing.completionPct ?? 0,
       };
     },
-    [worksheetDocs],
+    [state.worksheets],
   );
 
   const worksheets: WorksheetRecord[] = useMemo(() => {
     const ids: WorksheetId[] = ['ws1', 'ws2', 'ws3', 'ws4', 'ws5', 'ws6'];
     return ids.map((id) => {
-      const existing = worksheetDocs.find((w) => w.id === id);
+      const existing = state.worksheets.find((w) => w.id === id);
       if (existing) return existing;
       return {
         id,
-        ownerId: uid || '',
+        ownerId: LOCAL_OWNER_ID,
         worksheetId: id,
         data: getBlankWorksheetData(id),
         completionPct: 0,
       };
     });
-  }, [worksheetDocs, uid]);
+  }, [state.worksheets]);
 
   const gamification = useMemo(
     () =>
       computeGamification({
-        tasks,
-        sessions,
+        tasks: state.tasks,
+        sessions: state.sessions,
         projects,
-        reviews,
-        reflections,
+        reviews: state.reviews,
+        reflections: state.reflections,
         worksheets,
         restDays: profile.restDays,
         xpConfig: profile.xpConfig,
       }),
-    [tasks, sessions, projects, reviews, reflections, worksheets, profile.restDays, profile.xpConfig],
+    [state.tasks, state.sessions, projects, state.reviews, state.reflections, worksheets, profile.restDays, profile.xpConfig],
   );
 
   // ---------- Mutations ----------
 
   const saveProfile = useCallback(
     async (partial: Partial<Pick<UserProfile, 'displayName' | 'dailyFocus' | 'xpConfig' | 'restDays'>>) => {
-      if (!uid) return;
-      const path = `users/${uid}/meta/profile`;
-      setSavingState('saving');
-      try {
-        const ref = doc(db, 'users', uid, 'meta', 'profile');
-        const snap = await getDoc(ref);
+      setState((prev) => {
         const sanitizedXp: XpConfig = {
-          taskCompleted: Math.min(5000, Math.max(0, Number(partial.xpConfig?.taskCompleted ?? profile.xpConfig.taskCompleted))),
-          deepWorkSession: Math.min(5000, Math.max(0, Number(partial.xpConfig?.deepWorkSession ?? profile.xpConfig.deepWorkSession))),
-          learningSession: Math.min(5000, Math.max(0, Number(partial.xpConfig?.learningSession ?? profile.xpConfig.learningSession))),
-          projectMilestone: Math.min(5000, Math.max(0, Number(partial.xpConfig?.projectMilestone ?? profile.xpConfig.projectMilestone))),
-          weeklyReview: Math.min(5000, Math.max(0, Number(partial.xpConfig?.weeklyReview ?? profile.xpConfig.weeklyReview))),
-          monthlyProject: Math.min(10000, Math.max(0, Number(partial.xpConfig?.monthlyProject ?? profile.xpConfig.monthlyProject))),
+          taskCompleted: Math.min(5000, Math.max(0, Number(partial.xpConfig?.taskCompleted ?? prev.profile.xpConfig.taskCompleted))),
+          deepWorkSession: Math.min(5000, Math.max(0, Number(partial.xpConfig?.deepWorkSession ?? prev.profile.xpConfig.deepWorkSession))),
+          learningSession: Math.min(5000, Math.max(0, Number(partial.xpConfig?.learningSession ?? prev.profile.xpConfig.learningSession))),
+          projectMilestone: Math.min(5000, Math.max(0, Number(partial.xpConfig?.projectMilestone ?? prev.profile.xpConfig.projectMilestone))),
+          weeklyReview: Math.min(5000, Math.max(0, Number(partial.xpConfig?.weeklyReview ?? prev.profile.xpConfig.weeklyReview))),
+          monthlyProject: Math.min(10000, Math.max(0, Number(partial.xpConfig?.monthlyProject ?? prev.profile.xpConfig.monthlyProject))),
         };
-        const restDays = (partial.restDays ?? profile.restDays).slice(0, 400);
-        const displayName = (partial.displayName ?? profile.displayName).slice(0, 100);
-        const dailyFocus = (partial.dailyFocus ?? profile.dailyFocus).slice(0, 300);
-
-        if (!snap.exists()) {
-          await setDoc(ref, {
-            ownerId: uid,
-            displayName,
-            dailyFocus,
+        return {
+          ...prev,
+          profile: {
+            ownerId: LOCAL_OWNER_ID,
+            displayName: (partial.displayName ?? prev.profile.displayName).slice(0, 100),
+            dailyFocus: (partial.dailyFocus ?? prev.profile.dailyFocus).slice(0, 300),
             xpConfig: sanitizedXp,
-            restDays,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        } else {
-          await updateDoc(ref, {
-            displayName,
-            dailyFocus,
-            xpConfig: sanitizedXp,
-            restDays,
-            updatedAt: serverTimestamp(),
-          });
-        }
-        markSaved();
-      } catch (err) {
-        setSavingState('idle');
-        handleFirestoreError(err, OperationType.WRITE, path);
-      }
+            restDays: (partial.restDays ?? prev.profile.restDays).slice(0, 400),
+            updatedAt: new Date().toISOString(),
+          },
+        };
+      });
     },
-    [uid, profile, markSaved],
+    [],
   );
 
-  const saveWorksheet = useCallback(
-    async (wsId: WorksheetId, data: Record<string, unknown>) => {
-      if (!uid) return;
-      const path = `users/${uid}/worksheets/${wsId}`;
-      const completionPct = computeWorksheetCompletion(wsId, data);
-      setSavingState('saving');
-      try {
-        const ref = doc(db, 'users', uid, 'worksheets', wsId);
-        const snap = await getDoc(ref);
-        if (!snap.exists()) {
-          await setDoc(ref, {
-            ownerId: uid,
-            worksheetId: wsId,
-            data,
-            completionPct,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        } else {
-          await updateDoc(ref, {
-            data,
-            completionPct,
-            updatedAt: serverTimestamp(),
-          });
-        }
-        markSaved();
-      } catch (err) {
-        setSavingState('idle');
-        handleFirestoreError(err, OperationType.WRITE, path);
-      }
-    },
-    [uid, markSaved],
-  );
+  const saveWorksheet = useCallback(async (wsId: WorksheetId, data: Record<string, unknown>) => {
+    const completionPct = computeWorksheetCompletion(wsId, data);
+    setState((prev) => {
+      const rest = prev.worksheets.filter((w) => w.id !== wsId);
+      const record: WorksheetRecord = {
+        id: wsId,
+        ownerId: LOCAL_OWNER_ID,
+        worksheetId: wsId,
+        data,
+        completionPct,
+        updatedAt: new Date().toISOString(),
+      };
+      return { ...prev, worksheets: [...rest, record] };
+    });
+  }, []);
 
   const resetWorksheet = useCallback(
     async (wsId: WorksheetId) => {
-      if (!uid) return;
-      const path = `users/${uid}/worksheets/${wsId}`;
-      try {
-        await deleteDoc(doc(db, 'users', uid, 'worksheets', wsId));
-        notify(`Worksheet ${wsId.replace('ws', '')} reset to blank.`, 'neutral');
-      } catch (err) {
-        handleFirestoreError(err, OperationType.DELETE, path);
-      }
+      setState((prev) => ({
+        ...prev,
+        worksheets: prev.worksheets.filter((w) => w.id !== wsId),
+      }));
+      notify(`Worksheet ${wsId.replace('ws', '')} reset to blank.`, 'neutral');
     },
-    [uid, notify],
+    [notify],
   );
 
   const addTask = useCallback(
     async (task: Omit<DailyTask, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>) => {
-      if (!uid) return;
       const id = createBlankId();
-      const path = `users/${uid}/tasks/${id}`;
-      setSavingState('saving');
-      try {
-        await setDoc(doc(db, 'users', uid, 'tasks', id), {
-          ownerId: uid,
-          date: task.date,
-          title: task.title.trim().slice(0, 200),
-          description: task.description.slice(0, 2000),
-          category: task.category,
-          priority: task.priority,
-          estimatedMinutes: Math.min(1440, Math.max(0, Number(task.estimatedMinutes) || 0)),
-          actualMinutes: Math.min(1440, Math.max(0, Number(task.actualMinutes) || 0)),
-          status: task.status,
-          projectId: (task.projectId || '').slice(0, 128),
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        markSaved();
-        notify('Task added.');
-        return id;
-      } catch (err) {
-        setSavingState('idle');
-        handleFirestoreError(err, OperationType.CREATE, path);
-      }
+      const now = new Date().toISOString();
+      const nextTask: DailyTask = {
+        id,
+        ownerId: LOCAL_OWNER_ID,
+        date: task.date,
+        title: task.title.trim().slice(0, 200),
+        description: task.description.slice(0, 2000),
+        category: task.category,
+        priority: task.priority,
+        estimatedMinutes: Math.min(1440, Math.max(0, Number(task.estimatedMinutes) || 0)),
+        actualMinutes: Math.min(1440, Math.max(0, Number(task.actualMinutes) || 0)),
+        status: task.status,
+        projectId: (task.projectId || '').slice(0, 128),
+        createdAt: now,
+        updatedAt: now,
+      };
+      setState((prev) => {
+        const list = [nextTask, ...prev.tasks];
+        list.sort((a, b) => (a.date === b.date ? a.title.localeCompare(b.title) : b.date.localeCompare(a.date)));
+        return { ...prev, tasks: list };
+      });
+      notify('Task added.');
+      return id;
     },
-    [uid, markSaved, notify],
+    [notify],
   );
 
   const updateTask = useCallback(
     async (taskId: string, patch: Partial<Omit<DailyTask, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>>) => {
-      if (!uid) return;
-      const path = `users/${uid}/tasks/${taskId}`;
-      const existing = tasks.find((t) => t.id === taskId);
-      if (!existing) return;
-      setSavingState('saving');
-      try {
-        await updateDoc(doc(db, 'users', uid, 'tasks', taskId), {
-          date: patch.date ?? existing.date,
-          title: (patch.title ?? existing.title).trim().slice(0, 200),
-          description: (patch.description ?? existing.description).slice(0, 2000),
-          category: patch.category ?? existing.category,
-          priority: patch.priority ?? existing.priority,
-          estimatedMinutes: Math.min(1440, Math.max(0, Number(patch.estimatedMinutes ?? existing.estimatedMinutes) || 0)),
-          actualMinutes: Math.min(1440, Math.max(0, Number(patch.actualMinutes ?? existing.actualMinutes) || 0)),
-          status: patch.status ?? existing.status,
-          projectId: (patch.projectId ?? existing.projectId ?? '').slice(0, 128),
-          updatedAt: serverTimestamp(),
-        });
-        markSaved();
-      } catch (err) {
-        setSavingState('idle');
-        handleFirestoreError(err, OperationType.UPDATE, path);
-      }
+      setState((prev) => ({
+        ...prev,
+        tasks: prev.tasks.map((t) =>
+          t.id === taskId
+            ? {
+                ...t,
+                ...patch,
+                title: (patch.title ?? t.title).trim().slice(0, 200),
+                description: (patch.description ?? t.description).slice(0, 2000),
+                estimatedMinutes: Math.min(1440, Math.max(0, Number(patch.estimatedMinutes ?? t.estimatedMinutes) || 0)),
+                actualMinutes: Math.min(1440, Math.max(0, Number(patch.actualMinutes ?? t.actualMinutes) || 0)),
+                projectId: (patch.projectId ?? t.projectId ?? '').slice(0, 128),
+                updatedAt: new Date().toISOString(),
+              }
+            : t,
+        ),
+      }));
     },
-    [uid, tasks, markSaved],
+    [],
   );
 
   const deleteTask = useCallback(
     async (taskId: string) => {
-      if (!uid) return;
-      const path = `users/${uid}/tasks/${taskId}`;
-      try {
-        await deleteDoc(doc(db, 'users', uid, 'tasks', taskId));
-        notify('Task removed.', 'neutral');
-      } catch (err) {
-        handleFirestoreError(err, OperationType.DELETE, path);
-      }
+      setState((prev) => ({ ...prev, tasks: prev.tasks.filter((t) => t.id !== taskId) }));
+      notify('Task removed.', 'neutral');
     },
-    [uid, notify],
+    [notify],
   );
 
   const saveReflection = useCallback(
     async (date: string, patch: Omit<DailyReflection, 'id' | 'ownerId' | 'date' | 'createdAt' | 'updatedAt'>) => {
-      if (!uid) return;
-      const path = `users/${uid}/reflections/${date}`;
-      setSavingState('saving');
-      try {
-        const ref = doc(db, 'users', uid, 'reflections', date);
-        const snap = await getDoc(ref);
-        const payload = {
+      const now = new Date().toISOString();
+      setState((prev) => {
+        const rest = prev.reflections.filter((r) => r.date !== date);
+        const rec: DailyReflection = {
+          id: date,
+          ownerId: LOCAL_OWNER_ID,
+          date,
           learned: patch.learned.slice(0, 3000),
           built: patch.built.slice(0, 3000),
           struggled: patch.struggled.slice(0, 3000),
           accomplished: patch.accomplished.slice(0, 3000),
           improveTomorrow: patch.improveTomorrow.slice(0, 3000),
           isRestDay: Boolean(patch.isRestDay),
-          updatedAt: serverTimestamp(),
+          updatedAt: now,
         };
-        if (!snap.exists()) {
-          await setDoc(ref, {
-            ownerId: uid,
-            date,
-            ...payload,
-            createdAt: serverTimestamp(),
-          });
-        } else {
-          await updateDoc(ref, payload);
-        }
-        markSaved();
-      } catch (err) {
-        setSavingState('idle');
-        handleFirestoreError(err, OperationType.WRITE, path);
-      }
+        return { ...prev, reflections: [...rest, rec] };
+      });
     },
-    [uid, markSaved],
+    [],
   );
 
   const toggleRestDay = useCallback(
     async (date: string) => {
-      const current = profile.restDays || [];
-      const exists = current.includes(date);
-      const next = exists ? current.filter((d) => d !== date) : [...current, date];
-      await saveProfile({ restDays: next });
-      notify(exists ? 'Recovery day removed.' : 'Marked as recovery day — streak protected.', 'neutral');
+      let added = false;
+      setState((prev) => {
+        const current = prev.profile.restDays || [];
+        const exists = current.includes(date);
+        added = !exists;
+        const next = exists ? current.filter((d) => d !== date) : [...current, date];
+        return {
+          ...prev,
+          profile: { ...prev.profile, restDays: next, updatedAt: new Date().toISOString() },
+        };
+      });
+      notify(added ? 'Marked as recovery day — streak protected.' : 'Recovery day removed.', 'neutral');
     },
-    [profile.restDays, saveProfile, notify],
+    [notify],
   );
 
   const saveProject = useCallback(
     async (project: ProjectDoc) => {
-      if (!uid) return;
       const docId = project.id || `month-${String(project.monthIndex).padStart(2, '0')}`;
-      const path = `users/${uid}/projects/${docId}`;
-      setSavingState('saving');
-      try {
-        const ref = doc(db, 'users', uid, 'projects', docId);
-        const snap = await getDoc(ref);
-        const milestones = (project.milestones || []).slice(0, 50).map((m) => ({
+      const normalized: ProjectDoc = {
+        ...project,
+        id: docId,
+        ownerId: LOCAL_OWNER_ID,
+        monthIndex: Math.min(12, Math.max(1, Number(project.monthIndex) || 1)),
+        title: (project.title || '').slice(0, 200),
+        problem: (project.problem || '').slice(0, 2000),
+        targetUsers: (project.targetUsers || '').slice(0, 1000),
+        skillsDemonstrated: (project.skillsDemonstrated || '').slice(0, 1000),
+        deadline: (project.deadline || '').slice(0, 20),
+        githubUrl: normalizeUrl(project.githubUrl || '').slice(0, 500),
+        liveUrl: normalizeUrl(project.liveUrl || '').slice(0, 500),
+        docsUrl: normalizeUrl(project.docsUrl || '').slice(0, 500),
+        feedbackNotes: (project.feedbackNotes || '').slice(0, 4000),
+        milestones: (project.milestones || []).slice(0, 50).map((m) => ({
           id: String(m.id || createBlankId()).slice(0, 80),
           title: String(m.title || '').slice(0, 200),
           done: Boolean(m.done),
-        }));
-        const fields = {
-          monthIndex: Math.min(12, Math.max(1, Number(project.monthIndex) || 1)),
-          title: (project.title || '').slice(0, 200),
-          problem: (project.problem || '').slice(0, 2000),
-          targetUsers: (project.targetUsers || '').slice(0, 1000),
-          skillsDemonstrated: (project.skillsDemonstrated || '').slice(0, 1000),
-          deadline: (project.deadline || '').slice(0, 20),
-          status: project.status,
-          githubUrl: normalizeUrl(project.githubUrl || '').slice(0, 500),
-          liveUrl: normalizeUrl(project.liveUrl || '').slice(0, 500),
-          docsUrl: normalizeUrl(project.docsUrl || '').slice(0, 500),
-          feedbackNotes: (project.feedbackNotes || '').slice(0, 4000),
-          milestones,
-          updatedAt: serverTimestamp(),
-        };
-        const wasShipped = snap.exists() && snap.data()?.status === 'Shipped';
-        if (!snap.exists()) {
-          await setDoc(ref, { ownerId: uid, ...fields, createdAt: serverTimestamp() });
-        } else {
-          await updateDoc(ref, fields);
-        }
-        markSaved();
-        if (!wasShipped && project.status === 'Shipped') {
-          notify(`Shipped: ${project.title || `Month ${project.monthIndex} Project`}. Major achievement unlocked.`, 'gold');
-        }
-      } catch (err) {
-        setSavingState('idle');
-        handleFirestoreError(err, OperationType.WRITE, path);
+        })),
+        updatedAt: new Date().toISOString(),
+      };
+      let newlyShipped = false;
+      setState((prev) => {
+        const existing = prev.projects.find((p) => p.monthIndex === normalized.monthIndex || p.id === docId);
+        newlyShipped = existing?.status !== 'Shipped' && normalized.status === 'Shipped';
+        const rest = prev.projects.filter((p) => p.monthIndex !== normalized.monthIndex && p.id !== docId);
+        return { ...prev, projects: [...rest, normalized] };
+      });
+      if (newlyShipped) {
+        notify(`Shipped: ${normalized.title || `Month ${normalized.monthIndex} Project`}. Major achievement unlocked.`, 'gold');
       }
     },
-    [uid, markSaved, notify],
+    [notify],
   );
 
   const logFocusSession = useCallback(
     async (session: Omit<FocusSession, 'id' | 'ownerId' | 'createdAt'>) => {
-      if (!uid) return;
       const id = createBlankId();
-      const path = `users/${uid}/sessions/${id}`;
-      setSavingState('saving');
-      try {
-        await setDoc(doc(db, 'users', uid, 'sessions', id), {
-          ownerId: uid,
-          date: session.date,
-          mode: session.mode,
-          category: session.category,
-          durationMinutes: Math.min(480, Math.max(1, Math.round(Number(session.durationMinutes) || 1))),
-          taskId: (session.taskId || '').slice(0, 128),
-          projectId: (session.projectId || '').slice(0, 128),
-          label: (session.label || '').slice(0, 200),
-          notes: (session.notes || '').slice(0, 2000),
-          isIndependentCoding: Boolean(session.isIndependentCoding),
-          createdAt: serverTimestamp(),
-        });
-        // Auto-update linked task's actualMinutes!
-        if (session.taskId && session.mode !== 'shortBreak' && session.mode !== 'longBreak') {
-          const linked = tasks.find((t) => t.id === session.taskId);
-          if (linked) {
-            await updateTask(linked.id, {
-              actualMinutes: Math.min(1440, (linked.actualMinutes || 0) + Math.round(session.durationMinutes)),
-            });
-          }
-        }
-        markSaved();
-        notify(`Session logged (${Math.round(session.durationMinutes)} min).`);
-      } catch (err) {
-        setSavingState('idle');
-        handleFirestoreError(err, OperationType.CREATE, path);
-      }
+      const mins = Math.min(480, Math.max(1, Math.round(Number(session.durationMinutes) || 1)));
+      const rec: FocusSession = {
+        id,
+        ownerId: LOCAL_OWNER_ID,
+        date: session.date,
+        mode: session.mode,
+        category: session.category,
+        durationMinutes: mins,
+        taskId: (session.taskId || '').slice(0, 128),
+        projectId: (session.projectId || '').slice(0, 128),
+        label: (session.label || '').slice(0, 200),
+        notes: (session.notes || '').slice(0, 2000),
+        isIndependentCoding: Boolean(session.isIndependentCoding),
+        createdAt: new Date().toISOString(),
+      };
+      setState((prev) => {
+        const updatedTasks =
+          session.taskId && session.mode !== 'shortBreak' && session.mode !== 'longBreak'
+            ? prev.tasks.map((t) =>
+                t.id === session.taskId
+                  ? { ...t, actualMinutes: Math.min(1440, (t.actualMinutes || 0) + mins) }
+                  : t,
+              )
+            : prev.tasks;
+        const sessions = [rec, ...prev.sessions].sort((a, b) => b.date.localeCompare(a.date));
+        return { ...prev, sessions, tasks: updatedTasks };
+      });
+      notify(`Session logged (${mins} min).`);
     },
-    [uid, tasks, updateTask, markSaved, notify],
+    [notify],
   );
 
   const deleteFocusSession = useCallback(
     async (sessionId: string) => {
-      if (!uid) return;
-      const path = `users/${uid}/sessions/${sessionId}`;
-      try {
-        await deleteDoc(doc(db, 'users', uid, 'sessions', sessionId));
-        notify('Session deleted.', 'neutral');
-      } catch (err) {
-        handleFirestoreError(err, OperationType.DELETE, path);
-      }
+      setState((prev) => ({ ...prev, sessions: prev.sessions.filter((s) => s.id !== sessionId) }));
+      notify('Session deleted.', 'neutral');
     },
-    [uid, notify],
+    [notify],
   );
 
   const saveWeeklyReview = useCallback(
     async (review: Omit<WeeklyReview, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>) => {
-      if (!uid) return;
-      const path = `users/${uid}/reviews/${review.weekId}`;
-      setSavingState('saving');
-      try {
-        const ref = doc(db, 'users', uid, 'reviews', review.weekId);
-        const snap = await getDoc(ref);
-        const fields = {
-          whatWorked: review.whatWorked.slice(0, 3000),
-          whatDidntWork: review.whatDidntWork.slice(0, 3000),
-          completedSummary: review.completedSummary.slice(0, 3000),
-          changeNextWeek: review.changeNextWeek.slice(0, 3000),
-          shippedSomething: Boolean(review.shippedSomething),
-          shippedDetail: review.shippedDetail.slice(0, 1000),
-          plannedCount: Math.min(5000, Math.max(0, Number(review.plannedCount) || 0)),
-          completedCount: Math.min(5000, Math.max(0, Number(review.completedCount) || 0)),
-          updatedAt: serverTimestamp(),
-        };
-        if (!snap.exists()) {
-          await setDoc(ref, { ownerId: uid, weekId: review.weekId, ...fields, createdAt: serverTimestamp() });
-        } else {
-          await updateDoc(ref, fields);
-        }
-        markSaved();
-        notify(`Weekly review saved for ${review.weekId}.`);
-      } catch (err) {
-        setSavingState('idle');
-        handleFirestoreError(err, OperationType.WRITE, path);
-      }
+      const rec: WeeklyReview = {
+        ...review,
+        id: review.weekId,
+        ownerId: LOCAL_OWNER_ID,
+        updatedAt: new Date().toISOString(),
+      };
+      setState((prev) => {
+        const rest = prev.reviews.filter((r) => r.weekId !== review.weekId);
+        return { ...prev, reviews: [rec, ...rest].sort((a, b) => b.weekId.localeCompare(a.weekId)) };
+      });
+      notify(`Weekly review saved for ${review.weekId}.`);
     },
-    [uid, markSaved, notify],
+    [notify],
   );
 
   const saveContentPost = useCallback(
     async (post: Omit<ContentPost, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'> & { id?: string }) => {
-      if (!uid) return;
       const id = post.id || createBlankId();
-      const path = `users/${uid}/contentPosts/${id}`;
-      setSavingState('saving');
-      try {
-        const ref = doc(db, 'users', uid, 'contentPosts', id);
-        const snap = await getDoc(ref);
-        const fields = {
-          platform: post.platform,
-          title: post.title.trim().slice(0, 200),
-          idea: post.idea.slice(0, 3000),
-          publishDate: (post.publishDate || '').slice(0, 20),
-          status: post.status,
-          postUrl: normalizeUrl(post.postUrl || '').slice(0, 500),
-          projectId: (post.projectId || '').slice(0, 128),
-          updatedAt: serverTimestamp(),
+      const rec: ContentPost = {
+        id,
+        ownerId: LOCAL_OWNER_ID,
+        platform: post.platform,
+        title: post.title.trim().slice(0, 200),
+        idea: post.idea.slice(0, 3000),
+        publishDate: (post.publishDate || '').slice(0, 20),
+        status: post.status,
+        postUrl: normalizeUrl(post.postUrl || '').slice(0, 500),
+        projectId: (post.projectId || '').slice(0, 128),
+        updatedAt: new Date().toISOString(),
+      };
+      setState((prev) => {
+        const rest = prev.contentPosts.filter((c) => c.id !== id);
+        return {
+          ...prev,
+          contentPosts: [rec, ...rest].sort((a, b) => (b.publishDate || '').localeCompare(a.publishDate || '')),
         };
-        if (!snap.exists()) {
-          await setDoc(ref, { ownerId: uid, ...fields, createdAt: serverTimestamp() });
-        } else {
-          await updateDoc(ref, fields);
-        }
-        markSaved();
-        notify('Content item saved.');
-      } catch (err) {
-        setSavingState('idle');
-        handleFirestoreError(err, OperationType.WRITE, path);
-      }
+      });
+      notify('Content item saved.');
     },
-    [uid, markSaved, notify],
+    [notify],
   );
 
   const deleteContentPost = useCallback(
     async (postId: string) => {
-      if (!uid) return;
-      const path = `users/${uid}/contentPosts/${postId}`;
-      try {
-        await deleteDoc(doc(db, 'users', uid, 'contentPosts', postId));
-        notify('Content item deleted.', 'neutral');
-      } catch (err) {
-        handleFirestoreError(err, OperationType.DELETE, path);
-      }
+      setState((prev) => ({ ...prev, contentPosts: prev.contentPosts.filter((c) => c.id !== postId) }));
+      notify('Content item deleted.', 'neutral');
     },
-    [uid, notify],
+    [notify],
   );
 
   const saveWeeklyBlock = useCallback(
     async (block: Omit<WeeklyBlock, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'> & { id?: string }) => {
-      if (!uid) return;
       const id = block.id || createBlankId();
-      const path = `users/${uid}/weeklyBlocks/${id}`;
-      setSavingState('saving');
-      try {
-        const ref = doc(db, 'users', uid, 'weeklyBlocks', id);
-        const snap = await getDoc(ref);
-        const fields = {
-          day: block.day,
-          startHour: Math.min(23.5, Math.max(0, Number(block.startHour) || 0)),
-          durationHours: Math.min(16, Math.max(0.25, Number(block.durationHours) || 1)),
-          category: block.category,
-          title: block.title.trim().slice(0, 160),
-          notes: (block.notes || '').slice(0, 1000),
-          updatedAt: serverTimestamp(),
-        };
-        if (!snap.exists()) {
-          await setDoc(ref, { ownerId: uid, ...fields, createdAt: serverTimestamp() });
-        } else {
-          await updateDoc(ref, fields);
-        }
-        markSaved();
-      } catch (err) {
-        setSavingState('idle');
-        handleFirestoreError(err, OperationType.WRITE, path);
-      }
+      const rec: WeeklyBlock = {
+        id,
+        ownerId: LOCAL_OWNER_ID,
+        day: block.day,
+        startHour: Math.min(23.5, Math.max(0, Number(block.startHour) || 0)),
+        durationHours: Math.min(16, Math.max(0.25, Number(block.durationHours) || 1)),
+        category: block.category,
+        title: block.title.trim().slice(0, 160),
+        notes: (block.notes || '').slice(0, 1000),
+        updatedAt: new Date().toISOString(),
+      };
+      setState((prev) => ({
+        ...prev,
+        weeklyBlocks: [...prev.weeklyBlocks.filter((b) => b.id !== id), rec],
+      }));
     },
-    [uid, markSaved],
+    [],
   );
 
   const deleteWeeklyBlock = useCallback(
     async (blockId: string) => {
-      if (!uid) return;
-      const path = `users/${uid}/weeklyBlocks/${blockId}`;
-      try {
-        await deleteDoc(doc(db, 'users', uid, 'weeklyBlocks', blockId));
-        notify('Schedule block removed.', 'neutral');
-      } catch (err) {
-        handleFirestoreError(err, OperationType.DELETE, path);
-      }
+      setState((prev) => ({ ...prev, weeklyBlocks: prev.weeklyBlocks.filter((b) => b.id !== blockId) }));
+      notify('Schedule block removed.', 'neutral');
     },
-    [uid, notify],
+    [notify],
   );
 
   const resetEntireWorkspace = useCallback(async () => {
-    if (!uid) return;
-    const refs: ReturnType<typeof doc>[] = [];
-    if (profileDoc) refs.push(doc(db, 'users', uid, 'meta', 'profile'));
-    worksheetDocs.forEach((w) => refs.push(doc(db, 'users', uid, 'worksheets', w.id)));
-    tasks.forEach((t) => refs.push(doc(db, 'users', uid, 'tasks', t.id)));
-    reflections.forEach((r) => refs.push(doc(db, 'users', uid, 'reflections', r.id)));
-    projectDocs.forEach((p) => refs.push(doc(db, 'users', uid, 'projects', p.id)));
-    sessions.forEach((s) => refs.push(doc(db, 'users', uid, 'sessions', s.id)));
-    reviews.forEach((r) => refs.push(doc(db, 'users', uid, 'reviews', r.id)));
-    contentPosts.forEach((c) => refs.push(doc(db, 'users', uid, 'contentPosts', c.id)));
-    weeklyBlocks.forEach((b) => refs.push(doc(db, 'users', uid, 'weeklyBlocks', b.id)));
-
+    const empty = createEmptyState();
+    setState(empty);
     try {
-      for (let i = 0; i < refs.length; i += 400) {
-        const batch = writeBatch(db);
-        refs.slice(i, i + 400).forEach((r) => batch.delete(r));
-        await batch.commit();
-      }
-      notify('Workspace reset completely blank.', 'neutral');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `users/${uid}`);
+      window.localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // ignore
     }
-  }, [uid, profileDoc, worksheetDocs, tasks, reflections, projectDocs, sessions, reviews, contentPosts, weeklyBlocks, notify]);
+    notify('Workspace reset completely blank.', 'neutral');
+  }, [notify]);
 
   const buildBackupPayload = useCallback(() => {
     return {
@@ -887,55 +617,60 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         xpConfig: profile.xpConfig,
         restDays: profile.restDays,
       },
-      worksheets: worksheetDocs.map((w) => ({ id: w.id, data: w.data, completionPct: w.completionPct })),
-      tasks: tasks.map(({ id, ownerId: _o, createdAt: _c, updatedAt: _u, ...rest }) => ({ id, ...rest })),
-      reflections: reflections.map(({ id, ownerId: _o, createdAt: _c, updatedAt: _u, ...rest }) => ({ id, ...rest })),
-      projects: projectDocs.map(({ id, ownerId: _o, createdAt: _c, updatedAt: _u, ...rest }) => ({ id, ...rest })),
-      sessions: sessions.map(({ id, ownerId: _o, createdAt: _c, ...rest }) => ({ id, ...rest })),
-      reviews: reviews.map(({ id, ownerId: _o, createdAt: _c, updatedAt: _u, ...rest }) => ({ id, ...rest })),
-      contentPosts: contentPosts.map(({ id, ownerId: _o, createdAt: _c, updatedAt: _u, ...rest }) => ({ id, ...rest })),
-      weeklyBlocks: weeklyBlocks.map(({ id, ownerId: _o, createdAt: _c, updatedAt: _u, ...rest }) => ({ id, ...rest })),
+      worksheets: state.worksheets.map((w) => ({ id: w.id, data: w.data, completionPct: w.completionPct })),
+      tasks: state.tasks,
+      reflections: state.reflections,
+      projects: state.projects,
+      sessions: state.sessions,
+      reviews: state.reviews,
+      contentPosts: state.contentPosts,
+      weeklyBlocks: state.weeklyBlocks,
     };
-  }, [profile, worksheetDocs, tasks, reflections, projectDocs, sessions, reviews, contentPosts, weeklyBlocks]);
+  }, [profile, state]);
 
   const importWorkspaceBackup = useCallback(
     async (json: Record<string, unknown>) => {
-      if (!uid) return;
-      if (json.profile && typeof json.profile === 'object') {
-        const p = json.profile as Partial<UserProfile>;
-        await saveProfile({
-          displayName: typeof p.displayName === 'string' ? p.displayName : '',
-          dailyFocus: typeof p.dailyFocus === 'string' ? p.dailyFocus : '',
-          xpConfig: p.xpConfig,
-          restDays: Array.isArray(p.restDays) ? p.restDays.filter((x): x is string => typeof x === 'string') : [],
-        });
-      }
-      if (Array.isArray(json.worksheets)) {
-        for (const ws of json.worksheets) {
-          if (ws && typeof ws === 'object' && 'id' in ws && 'data' in ws) {
-            const id = (ws as { id: string }).id as WorksheetId;
-            if (['ws1', 'ws2', 'ws3', 'ws4', 'ws5', 'ws6'].includes(id)) {
-              await saveWorksheet(id, (ws as { data: Record<string, unknown> }).data);
-            }
-          }
+      setState((prev) => {
+        const next: StoredWorkspaceState = { ...prev };
+        if (json.profile && typeof json.profile === 'object') {
+          const p = json.profile as Partial<UserProfile>;
+          next.profile = {
+            ownerId: LOCAL_OWNER_ID,
+            displayName: typeof p.displayName === 'string' ? p.displayName : prev.profile.displayName,
+            dailyFocus: typeof p.dailyFocus === 'string' ? p.dailyFocus : prev.profile.dailyFocus,
+            xpConfig: { ...DEFAULT_XP_CONFIG, ...(p.xpConfig || prev.profile.xpConfig) },
+            restDays: Array.isArray(p.restDays) ? p.restDays.filter((x): x is string => typeof x === 'string') : prev.profile.restDays,
+          };
         }
-      }
-      if (Array.isArray(json.projects)) {
-        for (const pr of json.projects) {
-          if (pr && typeof pr === 'object') {
-            await saveProject(pr as ProjectDoc);
-          }
+        if (Array.isArray(json.worksheets)) {
+          next.worksheets = json.worksheets
+            .filter((w): w is { id: WorksheetId; data: Record<string, unknown>; completionPct?: number } =>
+              Boolean(w && typeof w === 'object' && 'id' in w && 'data' in w && ['ws1', 'ws2', 'ws3', 'ws4', 'ws5', 'ws6'].includes((w as { id: string }).id)),
+            )
+            .map((w) => ({
+              id: w.id,
+              ownerId: LOCAL_OWNER_ID,
+              worksheetId: w.id,
+              data: w.data,
+              completionPct: computeWorksheetCompletion(w.id, w.data),
+            }));
         }
-      }
+        if (Array.isArray(json.tasks)) next.tasks = json.tasks as DailyTask[];
+        if (Array.isArray(json.reflections)) next.reflections = json.reflections as DailyReflection[];
+        if (Array.isArray(json.projects)) next.projects = json.projects as ProjectDoc[];
+        if (Array.isArray(json.sessions)) next.sessions = json.sessions as FocusSession[];
+        if (Array.isArray(json.reviews)) next.reviews = json.reviews as WeeklyReview[];
+        if (Array.isArray(json.contentPosts)) next.contentPosts = json.contentPosts as ContentPost[];
+        if (Array.isArray(json.weeklyBlocks)) next.weeklyBlocks = json.weeklyBlocks as WeeklyBlock[];
+        return next;
+      });
       notify('Backup imported successfully.');
     },
-    [uid, saveProfile, saveWorksheet, saveProject, notify],
+    [notify],
   );
 
   const value: WorkspaceContextValue = {
-    user,
-    authReady,
-    dataLoading,
+    dataLoading: false,
     activePage,
     setActivePage,
     selectedProjectId,
@@ -943,13 +678,13 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     profile,
     worksheets,
     getWorksheetData,
-    tasks,
-    reflections,
+    tasks: state.tasks,
+    reflections: state.reflections,
     projects,
-    sessions,
-    reviews,
-    contentPosts,
-    weeklyBlocks,
+    sessions: state.sessions,
+    reviews: state.reviews,
+    contentPosts: state.contentPosts,
+    weeklyBlocks: state.weeklyBlocks,
     gamification,
     savingState,
     toasts,

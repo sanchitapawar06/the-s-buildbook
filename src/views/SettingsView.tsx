@@ -1,8 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Download, LogOut, RotateCcw, Upload } from 'lucide-react';
+import { Download, RotateCcw, Upload } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext';
 import { ConfirmDialog } from '../components/ConfirmDialog';
-import { signOutUser } from '../lib/firebase';
 import {
   downloadJsonBackup,
   exportAllWorksheetsPdf,
@@ -13,7 +12,6 @@ import { DEFAULT_XP_CONFIG, WORKSHEET_META } from '../types';
 
 export const SettingsView: React.FC = () => {
   const {
-    user,
     profile,
     saveProfile,
     worksheets,
@@ -57,21 +55,11 @@ export const SettingsView: React.FC = () => {
 
   return (
     <div className="max-w-4xl mx-auto space-y-10 animate-gold-in">
-      <header className="pb-6 border-b border-[#D4AF37]/20 flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <div className="text-xs text-[#D4AF37] mb-1">Preferences, Backup &amp; Privacy</div>
-          <h1 className="font-display text-3xl md:text-4xl font-semibold text-[#F5F3ED]">
-            Settings
-          </h1>
-        </div>
-        <button
-          type="button"
-          onClick={() => signOutUser()}
-          className="btn-ghost-gold inline-flex items-center gap-2 px-4 py-2 text-xs cursor-pointer"
-        >
-          <LogOut className="w-3.5 h-3.5" />
-          <span>Sign out</span>
-        </button>
+      <header className="pb-6 border-b border-[#D4AF37]/20">
+        <div className="text-xs text-[#D4AF37] mb-1">Preferences, Backup &amp; Privacy</div>
+        <h1 className="font-display text-3xl md:text-4xl font-semibold text-[#F5F3ED]">
+          Settings
+        </h1>
       </header>
 
       {/* Personal Profile */}
@@ -89,9 +77,9 @@ export const SettingsView: React.FC = () => {
             />
           </div>
           <div>
-            <label className="block text-xs text-[#A5A5A5] mb-1.5">Connected Account</label>
+            <label className="block text-xs text-[#A5A5A5] mb-1.5">Data Storage</label>
             <div className="px-3.5 py-2.5 text-sm text-[#A5A5A5] bg-[#111111] border border-[#F5F3ED]/8 rounded-md truncate">
-              {user?.email || 'Signed in'}
+              Private local browser storage (no login required)
             </div>
           </div>
         </div>
